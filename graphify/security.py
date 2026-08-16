@@ -492,18 +492,30 @@ _REDACTION_MARKER_CHARS = 8
 # Values that look like a secret assignment but carry no secret. Redacting these
 # costs documentation meaning for no privacy gain: `password: <your-password>` in
 # a README is instructions, not a credential.
-# The leading words must stay specific and the optional tail must start with a
-# separator: an alternative like `a[\w.\-]*` would classify `abc123def456` as a
-# placeholder and wave a real credential straight through.
+# The tail may only be built from further placeholder words. A free tail such as
+# `(?:[-_.][\w.\-]*)?` classified `password=my-Str0ngP4ssw0rd` and
+# `api_key=test_9f8e7d6c5b4a39281706` as placeholders and waved real credentials
+# straight through — the rule meant to protect documentation was the single
+# largest source of leaks.
+_PLACEHOLDER_WORD = (
+    r"(?:your|my|our|the|example|examples|sample|placeholder|dummy|fake|"
+    r"test|todo|tbd|changeme|change_me|redacted|none|null|nil|empty|"
+    r"here|value|values|goes|string|pass|password|secret|token|key|user|username|"
+    r"host|hostname|dbname|database|xxx+|yyy+|zzz+|\.\.\.)"
+)
 _PLACEHOLDER_VALUE_RE = re.compile(
     r"""(?ix)
     ^(?:
-        (?:your|my|example|examples|sample|placeholder|dummy|fake|
-           test|todo|tbd|changeme|change_me|redacted|none|null|nil|empty|xxx+|\.\.\.)
-        (?:[-_.][\w.\-]*)?
+        """ + _PLACEHOLDER_WORD + r"""(?:[-_. ]""" + _PLACEHOLDER_WORD + r""")*
+        (?:[-_.](?:token|key|secret|password|pass|credential|id|uri|url|name))*
       | <[^>]*>                     # <your-token-here>
       | \$\{[^}]*\}                 # ${API_TOKEN}
-      | \$[A-Za-z_][A-Za-z0-9_]*    # $API_TOKEN
+      | (?-i:\$[A-Z_][A-Z0-9_]*)    # $API_TOKEN — uppercase only, so that a real
+                                    # value like $uperSecret2024 is not excused.
+                                    # The (?-i:…) is load-bearing: the whole
+                                    # pattern is case-insensitive, so a plain
+                                    # [A-Z_] here matched lowercase as well and
+                                    # excused exactly the value it must not.
       | %[A-Za-z_][A-Za-z0-9_]*%    # %API_TOKEN%
       | \{\{[^}]*\}\}               # {{ api_token }}
       | os\.environ.*
@@ -515,14 +527,35 @@ _PLACEHOLDER_VALUE_RE = re.compile(
 
 # Private keys are the only multi-line shape here, so they are matched first:
 # every later rule is line-bounded and would otherwise shred the body.
+#
+# The body is restricted to base64 and header characters rather than `.*?` under
+# DOTALL. With a free body, a page of prose that merely MENTIONS the two markers
+# — "the key starts with -----BEGIN PRIVATE KEY----- and ends with -----END
+# PRIVATE KEY-----" — had everything between them deleted, and the report claimed
+# a successful redaction. Verified on a TLS how-to: ten lines became nine.
+# Restricting to base64 CHARACTERS was not enough — prose is made of those too,
+# plus spaces. The body must be whole LINES that are either a long unbroken
+# base64 run or an RFC 1421 header; English between two marker mentions is
+# neither.
+_PEM_BODY = r"\s*(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9\-]+:[^\r\n]*)[ \t]*\r?\n)+[ \t]*"
 _PEM_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
-    re.DOTALL,
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----" + _PEM_BODY +
+    r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----"
+)
+
+# A key that lost its footer — truncated by `_FILE_CHAR_CAP` or split by
+# `bisect_slice` — is still a key. For a SEC1 EC key the first base64 line IS the
+# private scalar, so "half the key survived" means full compromise.
+_PEM_UNCLOSED_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----"
+    r"(?![\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY)"
+    r"[\s\S]*"
 )
 
 # scheme://user:password@host — the password is the target; the host stays, since
-# the host is a real edge in the graph.
-_URL_CREDENTIALS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/:@]+):([^\s/@]+)@")
+# the host is a real edge in the graph. The user part is optional: `redis://:pw@`
+# is the canonical Redis form, and requiring a username let it through.
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/:@]*):([^\s/@]+)@")
 
 # Vendor-issued tokens carry their own prefix, so they can be matched on shape
 # alone with essentially no false-positive risk. Longest-prefix alternatives come
@@ -543,7 +576,11 @@ _KNOWN_TOKEN_RE = re.compile(
 )
 
 _SECRET_NAME = (
-    r"(?:pass(?:word|wd|phrase)?|secret|token|nonce|proof"
+    # Bare `pass` is out of the vocabulary on purpose: with the corrected
+# lookbehind it matched ordinary hyphenated English — `post-pass:` in a
+# changelog became a redaction. `password`/`passwd`/`passphrase` carry the
+# meaning; `pass` alone as a config key is rare enough to lose.
+    r"(?:pass(?:word|wd|phrase)|secret|token|nonce|proof"
     r"|(?:api|access|secret|private|signing|encryption|session)[_\-]?key"
     r"|(?:client|app|application)[_\-]?secret"
     r"|(?:auth|access|refresh|bearer|id|admin|api|app|user|session)[_\-]?token"
@@ -558,19 +595,52 @@ _SECRET_NAME = (
 # the bare run has to stop at `}` and `]` so it does not swallow the rest of an
 # inline table, which would otherwise clip `${API_TOKEN}` to `${API_TOKEN` and
 # defeat the placeholder check below.
+# The lookbehind excludes only letters and digits. It used to exclude `_` and `-`
+# as well, which blocked every prefixed name there is — DB_PASSWORD,
+# AWS_SECRET_ACCESS_KEY, X-API-KEY, db-password, _authToken. Measured: eight of
+# nine secrets in a realistic deploy.md reached the prompt while the counter
+# reported two successful redactions. That single character class was the
+# difference between a working rule and a decorative one.
+#
+# The name may carry a suffix (`SECRET_KEY_BASE`), the separator may be preceded
+# by a closing quote (JSON) and may be followed by an auth scheme, because
+# `Authorization: Bearer <token>` otherwise redacted the word "Bearer" and left
+# the token — a leak reported as a success.
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"""(?ix)
-    (?<![A-Za-z0-9_\-])
-    (""" + _SECRET_NAME + r""")     # 1: name
-    (\s*[:=]\s*)                    # 2: separator
-    (                               # 3: value
+    # No lookbehind: PGPASSWORD and MYSQLPASSWORD glue the vocabulary word to a
+    # prefix with no separator. Safe now that bare `pass` is gone and the suffix
+    # must attach through _ or -; measured at zero false positives on the whole
+    # graphify corpus.
+    (""" + _SECRET_NAME + r"""(?:[_\-]\w+)*)            # 1: name (+ _SUFFIX)
+    ("?\s*[:=]\s*                                      # 2: separator
+        (?:(?:Bearer|Basic|Digest|Token|SSWS)[ \t]+)?
+    )
+    (?![|>][+\-]?[ \t]*(?:\r?\n|$))                    # YAML block scalar: handled
+                                                       # by its own rule below, and
+                                                       # redacting the `|` alone
+                                                       # both broke the YAML and
+                                                       # left the secret in place
+    (                                                  # 3: value
         "[^"\r\n]*"
       | '[^'\r\n]*'
       | \$\{[^}\r\n]*\}
       | \{\{[^}\r\n]*\}\}
       | %[A-Za-z_][A-Za-z0-9_]*%
-      | [^\s,;)\]}\r\n]+
+      | <[^>\r\n]*>
+      | [^\s)\]}\r\n]+
     )
+    """
+)
+
+# `password: |` followed by indented lines — the secret lives below the key, so a
+# line-bounded rule cannot see it at all.
+_SECRET_BLOCK_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9])
+    (""" + _SECRET_NAME + r"""(?:[_\-]\w+)*)
+    (\s*:\s*[|>][+\-]?[ \t]*\r?\n)
+    ((?:[ \t]+\S[^\r\n]*\r?\n?)+)
     """
 )
 
@@ -600,8 +670,24 @@ def redaction_marker(value: str, kind: str = "redacted") -> str:
     return f"<{kind}:{digest[:_REDACTION_MARKER_CHARS]}>"
 
 
+# Words that occupy the value slot of a secret-shaped name but are settings, not
+# credentials: `id-token: write` in a GitHub workflow, `auth: required` in nginx.
+_NON_SECRET_VALUES = frozenset({
+    "write", "read", "readonly", "read-only", "none", "null", "nil", "true",
+    "false", "yes", "no", "on", "off", "required", "optional", "enabled",
+    "disabled", "auto", "default", "always", "never", "inherit",
+})
+
+
 def _is_placeholder(value: str) -> bool:
-    return bool(_PLACEHOLDER_VALUE_RE.match(value.strip().strip("\"'")))
+    stripped = value.strip().strip("\"'`")
+    if stripped.lower() in _NON_SECRET_VALUES:
+        return True
+    # `sk-...`, `ghp_…` — a token prefix followed by an ellipsis is the universal
+    # way documentation writes "your key goes here".
+    if stripped.endswith(("...", "…")) and len(stripped) <= 24:
+        return True
+    return bool(_PLACEHOLDER_VALUE_RE.match(stripped))
 
 
 def redact_secrets(text: str) -> tuple[str, int]:
@@ -622,19 +708,38 @@ def redact_secrets(text: str) -> tuple[str, int]:
         hits += 1
         return redaction_marker(match.group(0), kind)
 
-    text = _PEM_PRIVATE_KEY_RE.sub(lambda m: _replace(m, "redacted-private-key"), text)
+    # `pem` rather than `private-key`: with the corrected lookbehind the name
+    # vocabulary now matches inside the marker itself, and the rule began
+    # redacting its own output on a second pass.
+    text = _PEM_PRIVATE_KEY_RE.sub(lambda m: _replace(m, "redacted-pem"), text)
+    text = _PEM_UNCLOSED_RE.sub(lambda m: _replace(m, "redacted-pem"), text)
 
     def _url_credentials(match: re.Match) -> str:
         nonlocal hits
+        # `postgresql://user:pass@host/db` in a README is a usage example; the
+        # word "pass" is the placeholder, not a password.
+        if _is_placeholder(match.group(3)):
+            return match.group(0)
         hits += 1
         return f"{match.group(1)}{match.group(2)}:{redaction_marker(match.group(3))}@"
 
     text = _URL_CREDENTIALS_RE.sub(_url_credentials, text)
     text = _KNOWN_TOKEN_RE.sub(_replace, text)
 
+    def _block(match: re.Match) -> str:
+        nonlocal hits
+        hits += 1
+        return f"{match.group(1)}{match.group(2)}  {redaction_marker(match.group(3))}\n"
+
+    text = _SECRET_BLOCK_RE.sub(_block, text)
+
     def _assignment(match: re.Match) -> str:
         nonlocal hits
         name, separator, value = match.group(1), match.group(2), match.group(3)
+        # Never re-redact an existing marker: idempotence has to hold whatever
+        # the name vocabulary happens to match inside it.
+        if value.startswith("<redacted"):
+            return match.group(0)
         if _is_placeholder(value):
             return match.group(0)
         quote = value[0] if value[:1] in {'"', "'"} and value[-1:] == value[:1] else ""
