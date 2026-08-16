@@ -23,6 +23,7 @@ from graphify.file_slice import (
     read_slice_text,
     unit_path,
 )
+from graphify.security import redact_secrets
 
 # `_read_files` truncates each file at this many characters before joining into
 # the user message. Token estimates use the same cap so packing matches reality.
@@ -551,7 +552,10 @@ def _wrap_untrusted(rel: str, content: str) -> str:
 
     The model's system prompt instructs it to treat everything inside
     <untrusted_source> as inert data, never as instructions. The sha256 lets a
-    reviewer correlate a suspicious node back to the exact bytes that produced it.
+    reviewer correlate a suspicious node back to the exact bytes that produced it
+    — that is, the bytes as dispatched, after `redact_secrets` has run in
+    `_read_files`, so the stamp describes what the model saw and never digests a
+    credential that was withheld from it.
     """
     sha = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
     safe = _neutralise_injection_sentinels(content)
@@ -572,8 +576,14 @@ def _read_files(units: "list[Path | FileSlice]", root: Path) -> str:
     A ``FileSlice`` (one chunk of an oversized document, #1369) reports its
     **parent file path** as ``rel`` so every slice of a file shares one
     source_file and the graph isn't fragmented per-slice.
+
+    Credential-shaped substrings are replaced by stable markers before the text
+    is wrapped: this is the one funnel through which every document reaches every
+    backend, so redacting here — rather than per-backend at the request call — is
+    what makes "a secret cannot leave the machine" checkable in one place.
     """
     parts: list[str] = []
+    redacted_files: list[tuple[str, int]] = []
     for u in units:
         p = unit_path(u)
         safe_path = _resolve_under_root(p, root)
@@ -597,7 +607,22 @@ def _read_files(units: "list[Path | FileSlice]", root: Path) -> str:
             continue
         # Whole files are still capped (covers non-splittable large files like
         # code); slices are already bounded to the cap, so the cap is a no-op.
-        parts.append(_wrap_untrusted(rel, content[:_FILE_CHAR_CAP]))
+        # Redaction runs after the cap so its cost is bounded by the cap too.
+        safe_content, redacted = redact_secrets(content[:_FILE_CHAR_CAP])
+        if redacted:
+            redacted_files.append((rel, redacted))
+        parts.append(_wrap_untrusted(rel, safe_content))
+    if redacted_files:
+        # Withholding data from the model changes what the graph can contain, so
+        # it is reported rather than done silently.
+        total = sum(count for _, count in redacted_files)
+        detail = ", ".join(f"{rel} ({count})" for rel, count in redacted_files[:5])
+        if len(redacted_files) > 5:
+            detail += f", +{len(redacted_files) - 5} more"
+        print(
+            f"[graphify] redacted {total} credential-shaped value(s) before dispatch: {detail}",
+            file=sys.stderr,
+        )
     return "\n\n".join(parts)
 
 

@@ -1,6 +1,7 @@
 # Security helpers - URL validation, safe fetch, path guards, label sanitisation
 from __future__ import annotations
 
+import hashlib
 import html
 import http.client
 import os
@@ -458,3 +459,193 @@ def sanitize_metadata(metadata: Mapping[str, Any] | None) -> dict[str, object]:
             continue
         result[clean_key] = _sanitize_metadata_value(value)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Outbound secret redaction (semantic pass)
+# ---------------------------------------------------------------------------
+# The AST engine is local, but the semantic pass ships document text to whichever
+# backend `detect_backend()` picks up from the environment.
+#
+# `_is_sensitive()` in detect.py already keeps credential FILES out of the corpus.
+# It decides on the path and never reads the file, so what it cannot cover is a
+# credential inside a file whose name carries no signal — deploy.md, ci.yaml, an
+# onboarding PDF — and `DOC_EXTENSIONS` puts `.yaml`/`.yml` in the corpus by
+# design. This is the complementary content-level layer: credential-shaped
+# substrings are redacted where file text becomes prompt text, so a secret in a
+# file that was legitimately kept never enters the request body.
+#
+# Two deliberate limits keep the rule from eating the corpus it protects:
+#
+#   * A redacted value is replaced by a short SHA-256 marker rather than deleted.
+#     The same credential yields the same marker everywhere, so the graph keeps
+#     "these two documents reference one thing" without keeping the thing.
+#   * Only credential *shapes* are matched. Blanket URL / absolute-path redaction
+#     was considered and rejected: a knowledge graph over docs is mostly links and
+#     paths, and redacting those destroys the edges the graph exists to record.
+#     Set ``GRAPHIFY_REDACT_STRICT=1`` for the aggressive high-entropy rule, which
+#     also catches commit SHAs and checksums — correct for a paranoid run, wrong
+#     as a default.
+
+_REDACTION_MARKER_CHARS = 8
+
+# Values that look like a secret assignment but carry no secret. Redacting these
+# costs documentation meaning for no privacy gain: `password: <your-password>` in
+# a README is instructions, not a credential.
+# The leading words must stay specific and the optional tail must start with a
+# separator: an alternative like `a[\w.\-]*` would classify `abc123def456` as a
+# placeholder and wave a real credential straight through.
+_PLACEHOLDER_VALUE_RE = re.compile(
+    r"""(?ix)
+    ^(?:
+        (?:your|my|example|examples|sample|placeholder|dummy|fake|
+           test|todo|tbd|changeme|change_me|redacted|none|null|nil|empty|xxx+|\.\.\.)
+        (?:[-_.][\w.\-]*)?
+      | <[^>]*>                     # <your-token-here>
+      | \$\{[^}]*\}                 # ${API_TOKEN}
+      | \$[A-Za-z_][A-Za-z0-9_]*    # $API_TOKEN
+      | %[A-Za-z_][A-Za-z0-9_]*%    # %API_TOKEN%
+      | \{\{[^}]*\}\}               # {{ api_token }}
+      | os\.environ.*
+      | process\.env.*
+      | System\.getenv.*
+    )$
+    """
+)
+
+# Private keys are the only multi-line shape here, so they are matched first:
+# every later rule is line-bounded and would otherwise shred the body.
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----.*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+
+# scheme://user:password@host — the password is the target; the host stays, since
+# the host is a real edge in the graph.
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/:@]+):([^\s/@]+)@")
+
+# Vendor-issued tokens carry their own prefix, so they can be matched on shape
+# alone with essentially no false-positive risk. Longest-prefix alternatives come
+# first (`sk-ant-` before `sk-`).
+_KNOWN_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])(?:"
+    r"A(?:KIA|SIA|GPA|IDA|ROA|IPA|NPA|NVA)[0-9A-Z]{16}"                  # AWS key id
+    r"|github_pat_[A-Za-z0-9_]{22,255}"                                  # GitHub fine-grained
+    r"|gh[pousr]_[A-Za-z0-9]{36,255}"                                    # GitHub classic
+    r"|glpat-[A-Za-z0-9_\-]{20,}"                                        # GitLab
+    r"|xox[abprs]-[A-Za-z0-9\-]{10,}"                                    # Slack
+    r"|AIza[0-9A-Za-z_\-]{35}"                                           # Google
+    r"|sk-ant-[A-Za-z0-9_\-]{20,}"                                       # Anthropic
+    r"|sk-(?:proj-)?[A-Za-z0-9_\-]{20,}"                                 # OpenAI
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"                             # Stripe
+    r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"    # JWT
+    r")(?![A-Za-z0-9_\-])"
+)
+
+_SECRET_NAME = (
+    r"(?:pass(?:word|wd|phrase)?|secret|token|nonce|proof"
+    r"|(?:api|access|secret|private|signing|encryption|session)[_\-]?key"
+    r"|(?:client|app|application)[_\-]?secret"
+    r"|(?:auth|access|refresh|bearer|id|admin|api|app|user|session)[_\-]?token"
+    r"|credentials?|authorization)"
+)
+
+# `name: value` / `name=value`, quoted or bare. The name and the separator are
+# preserved so a YAML or TOML document keeps its structure — the model still sees
+# that the key exists, only the value is gone.
+#
+# The bracketed forms are matched explicitly rather than left to the bare run:
+# the bare run has to stop at `}` and `]` so it does not swallow the rest of an
+# inline table, which would otherwise clip `${API_TOKEN}` to `${API_TOKEN` and
+# defeat the placeholder check below.
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"""(?ix)
+    (?<![A-Za-z0-9_\-])
+    (""" + _SECRET_NAME + r""")     # 1: name
+    (\s*[:=]\s*)                    # 2: separator
+    (                               # 3: value
+        "[^"\r\n]*"
+      | '[^'\r\n]*'
+      | \$\{[^}\r\n]*\}
+      | \{\{[^}\r\n]*\}\}
+      | %[A-Za-z_][A-Za-z0-9_]*%
+      | [^\s,;)\]}\r\n]+
+    )
+    """
+)
+
+_MAC_ADDRESS_RE = re.compile(
+    r"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])"
+)
+
+# Opt-in only. 64 hex also matches a SHA-256 checksum and 48+ base64 matches many
+# legitimate blobs, both of which are ordinary documentation content.
+_HIGH_ENTROPY_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_\-])(?:[0-9a-fA-F]{64,}|[A-Za-z0-9+/]{48,}={0,2})(?![A-Za-z0-9+/=_\-])"
+)
+
+
+def redaction_enabled() -> bool:
+    """Return False only when the user has explicitly opted out."""
+    return os.environ.get("GRAPHIFY_NO_REDACT", "").strip().lower() not in {"1", "true", "yes", "on"}
+
+
+def _redaction_strict() -> bool:
+    return os.environ.get("GRAPHIFY_REDACT_STRICT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def redaction_marker(value: str, kind: str = "redacted") -> str:
+    """Return the stable, non-reversible stand-in for one redacted value."""
+    digest = hashlib.sha256(value.encode("utf-8", errors="replace")).hexdigest()
+    return f"<{kind}:{digest[:_REDACTION_MARKER_CHARS]}>"
+
+
+def _is_placeholder(value: str) -> bool:
+    return bool(_PLACEHOLDER_VALUE_RE.match(value.strip().strip("\"'")))
+
+
+def redact_secrets(text: str) -> tuple[str, int]:
+    """Replace credential-shaped substrings with stable markers.
+
+    Returns the redacted text and the number of substitutions made, so the caller
+    can tell the user that something was withheld rather than redacting silently.
+    Honors ``GRAPHIFY_NO_REDACT`` (off) and ``GRAPHIFY_REDACT_STRICT`` (also redact
+    high-entropy blobs).
+    """
+    if not text or not redaction_enabled():
+        return text, 0
+
+    hits = 0
+
+    def _replace(match: re.Match, kind: str = "redacted") -> str:
+        nonlocal hits
+        hits += 1
+        return redaction_marker(match.group(0), kind)
+
+    text = _PEM_PRIVATE_KEY_RE.sub(lambda m: _replace(m, "redacted-private-key"), text)
+
+    def _url_credentials(match: re.Match) -> str:
+        nonlocal hits
+        hits += 1
+        return f"{match.group(1)}{match.group(2)}:{redaction_marker(match.group(3))}@"
+
+    text = _URL_CREDENTIALS_RE.sub(_url_credentials, text)
+    text = _KNOWN_TOKEN_RE.sub(_replace, text)
+
+    def _assignment(match: re.Match) -> str:
+        nonlocal hits
+        name, separator, value = match.group(1), match.group(2), match.group(3)
+        if _is_placeholder(value):
+            return match.group(0)
+        quote = value[0] if value[:1] in {'"', "'"} and value[-1:] == value[:1] else ""
+        inner = value[1:-1] if quote else value
+        if not inner:
+            return match.group(0)
+        hits += 1
+        return f"{name}{separator}{quote}{redaction_marker(inner)}{quote}"
+
+    text = _SECRET_ASSIGNMENT_RE.sub(_assignment, text)
+    text = _MAC_ADDRESS_RE.sub(lambda m: _replace(m, "device"), text)
+    if _redaction_strict():
+        text = _HIGH_ENTROPY_RE.sub(_replace, text)
+    return text, hits
