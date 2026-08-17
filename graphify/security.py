@@ -709,6 +709,154 @@ _HIGH_ENTROPY_RE = re.compile(
 _optout_announced = False
 
 
+# ---------------------------------------------------------------------------
+# Outbound image metadata
+# ---------------------------------------------------------------------------
+# Text redaction does not reach pixels, but it does not have to: what leaves with
+# a photograph and is not visible in it lives in the metadata containers, and
+# those are structured. A phone screenshot pasted into documentation carries the
+# device model; a photograph carries GPS coordinates of wherever it was taken,
+# which for a developer's desk is a home address. Nobody chose to send that, and
+# nobody can see it in the image they attached.
+#
+# Stripping is done by walking the container, not by decoding the image: no
+# dependency is added, nothing is re-encoded, and the pixels are byte-identical
+# afterwards. Any surprise in the structure returns the original bytes untouched
+# — a corrupted image would be a worse outcome than a retained EXIF block.
+
+# APP1 carries EXIF and XMP, APP13 carries the Photoshop/IPTC block, COM is a
+# free-text comment. APP0 (JFIF) and APP2 (ICC colour profile) are left alone:
+# they are how the image renders, not what it remembers.
+_JPEG_DROP = {0xE1: "APP1/Exif", 0xED: "APP13/IPTC", 0xFE: "COM"}
+_JPEG_STANDALONE = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7}
+_PNG_DROP = {b"tEXt", b"zTXt", b"iTXt", b"eXIf", b"tIME"}
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _strip_jpeg(raw: bytes) -> "tuple[bytes, list[str]]":
+    if not raw.startswith(b"\xff\xd8"):
+        return raw, []
+    out = bytearray(b"\xff\xd8")
+    removed: list[str] = []
+    i, n = 2, len(raw)
+    while i < n:
+        if raw[i] != 0xFF:
+            return raw, []                       # expected a marker, found data
+        while i < n and raw[i] == 0xFF:          # fill bytes are legal padding
+            i += 1
+        if i >= n:
+            return raw, []
+        marker = raw[i]
+        i += 1
+        if marker in _JPEG_STANDALONE:
+            out += bytes((0xFF, marker))
+            continue
+        if marker == 0xD9:                       # EOI
+            out += b"\xff\xd9"
+            return bytes(out), removed
+        if i + 2 > n:
+            return raw, []
+        seg_len = int.from_bytes(raw[i : i + 2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            return raw, []
+        if marker in _JPEG_DROP:
+            removed.append(_JPEG_DROP[marker])
+        else:
+            out += bytes((0xFF, marker)) + raw[i : i + seg_len]
+        i += seg_len
+        if marker == 0xDA:                       # SOS: entropy data to the end
+            out += raw[i:]
+            return bytes(out), removed
+    return bytes(out), removed
+
+
+def _strip_png(raw: bytes) -> "tuple[bytes, list[str]]":
+    if not raw.startswith(_PNG_SIGNATURE):
+        return raw, []
+    out = bytearray(_PNG_SIGNATURE)
+    removed: list[str] = []
+    i, n = len(_PNG_SIGNATURE), len(raw)
+    while i + 8 <= n:
+        length = int.from_bytes(raw[i : i + 4], "big")
+        ctype = raw[i + 4 : i + 8]
+        end = i + 12 + length                    # length + type + data + crc
+        if end > n:
+            return raw, []
+        if ctype in _PNG_DROP:
+            removed.append(ctype.decode("ascii", "replace"))
+        else:
+            out += raw[i:end]                    # whole chunks only: CRC stays valid
+        i = end
+        if ctype == b"IEND":
+            break
+    return bytes(out), removed
+
+
+def _strip_webp(raw: bytes) -> "tuple[bytes, list[str]]":
+    if len(raw) < 12 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        return raw, []
+    declared = int.from_bytes(raw[4:8], "little")
+    n = min(len(raw), 8 + declared)
+    body = bytearray()
+    removed: list[str] = []
+    i = 12
+    while i + 8 <= n:
+        fourcc = raw[i : i + 4]
+        size = int.from_bytes(raw[i + 4 : i + 8], "little")
+        end = i + 8 + size + (size & 1)          # chunks are padded to even
+        if end > n:
+            return raw, []
+        if fourcc in (b"EXIF", b"XMP "):
+            removed.append(fourcc.decode("ascii", "replace").strip())
+        else:
+            body += raw[i:end]
+        i = end
+    if not removed:
+        return raw, []
+    # The VP8X header advertises which optional chunks exist. Leaving the Exif
+    # and XMP flags set after removing the chunks makes the file inconsistent,
+    # and strict decoders reject it.
+    if body[:4] == b"VP8X" and len(body) >= 9:
+        body[8] &= ~0b00001100
+    return b"RIFF" + (len(body) + 4).to_bytes(4, "little") + b"WEBP" + bytes(body), removed
+
+
+_IMAGE_STRIPPERS = {
+    "image/jpeg": _strip_jpeg,
+    "image/png": _strip_png,
+    "image/webp": _strip_webp,
+}
+
+
+def strip_image_metadata(raw: bytes, media_type: str = "") -> "tuple[bytes, list[str]]":
+    """Remove metadata containers from *raw*; return the bytes and what went.
+
+    An empty list means nothing was found to remove OR the format is not one this
+    function walks. The caller is expected to say which, because "no metadata" and
+    "not inspected" are different facts and only one of them is reassuring.
+    GIF is deliberately absent: its comment and application extensions require a
+    full block walk, and a half-parse that guesses wrong corrupts the file.
+    """
+    stripper = _IMAGE_STRIPPERS.get((media_type or "").lower())
+    if stripper is None or not raw:
+        return raw, []
+    try:
+        return stripper(raw)
+    except (IndexError, ValueError):
+        # Never hand back something that might not decode.
+        return raw, []
+
+
+def image_metadata_supported(media_type: str) -> bool:
+    """True when :func:`strip_image_metadata` walks this format at all."""
+    return (media_type or "").lower() in _IMAGE_STRIPPERS
+
+
+def images_enabled() -> bool:
+    """False when the user asked that pixels stay on this machine."""
+    return os.environ.get("GRAPHIFY_NO_IMAGES", "").strip().lower() not in {"1", "true", "yes", "on"}
+
+
 def redaction_enabled() -> bool:
     """Return False only when the user has explicitly opted out.
 

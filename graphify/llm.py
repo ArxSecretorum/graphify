@@ -23,7 +23,12 @@ from graphify.file_slice import (
     read_slice_text,
     unit_path,
 )
-from graphify.security import redact_secrets
+from graphify.security import (
+    image_metadata_supported,
+    images_enabled,
+    redact_secrets,
+    strip_image_metadata,
+)
 
 # `_read_files` truncates each file at this many characters before joining into
 # the user message. Token estimates use the same cap so packing matches reality.
@@ -839,6 +844,8 @@ def _build_image_refs(image_files: list[Path], root: Path, *, read_bytes: bool =
     load (potentially tens of MB of) bytes that would never be used.
     """
     refs: list[_ImageRef] = []
+    stripped: dict[str, list[str]] = {}
+    unparsed: list[str] = []
     for p in image_files:
         abs_path = _resolve_under_root(p, root)
         if abs_path is None:
@@ -868,7 +875,27 @@ def _build_image_refs(image_files: list[Path], root: Path, *, read_bytes: bool =
                     file=sys.stderr,
                 )
                 raw = None
+        if raw is not None:
+            raw, dropped = strip_image_metadata(raw, media)
+            if dropped:
+                stripped[rel] = dropped
+            elif not image_metadata_supported(media):
+                unparsed.append(rel)
         refs.append(_ImageRef(abs_path, rel, media, raw))
+
+    # Pixels are the one thing here that no rule can read, so what happens to
+    # them is reported rather than assumed. Saying "3 images sent" is the whole
+    # point: the user chose to attach a screenshot, not to publish where the
+    # phone that took it was standing.
+    inline = sum(1 for r in refs if r.raw is not None)
+    if inline:
+        note = f"[graphify] {inline} image(s) dispatched as pixels"
+        if stripped:
+            kinds = sorted({k for kinds in stripped.values() for k in kinds})
+            note += f"; metadata removed from {len(stripped)} ({', '.join(kinds)})"
+        if unparsed:
+            note += f"; {len(unparsed)} in a format whose metadata is NOT inspected"
+        print(note + ". Set GRAPHIFY_NO_IMAGES=1 to keep pixels local.", file=sys.stderr)
     return refs
 
 
@@ -1826,7 +1853,13 @@ def extract_files_direct(
     # path-based backends (claude-cli) and non-vision backends do not.
     read_bytes = vision and backend not in _PATH_IMAGE_BACKENDS
     image_refs = _build_image_refs(image_files, root, read_bytes=read_bytes) if image_files else []
-    if image_refs and not vision:
+    if image_refs and (not vision or not images_enabled()):
+        if image_refs and vision:
+            print(
+                f"[graphify] GRAPHIFY_NO_IMAGES is set: {len(image_refs)} image(s) become "
+                "reference nodes, their pixels stay on this machine.",
+                file=sys.stderr,
+            )
         image_refs = _strip_pixels(image_refs)
     max_out = _resolve_max_tokens(cfg.get("max_tokens", 8192))
 

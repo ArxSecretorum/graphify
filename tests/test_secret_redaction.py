@@ -693,3 +693,146 @@ def test_the_other_outbound_path_redacts_before_it_dispatches(monkeypatch):
         llm._call_llm(prompt, backend="claude", max_tokens=8)
 
     assert seen["text"] == prompt, "the prompt did not reach the redactor"
+
+
+# ---------------------------------------------------------------------------
+# Image metadata. Text redaction cannot reach pixels, but what leaves with a
+# photograph and is invisible in it is not pixels — it is a structured metadata
+# block: GPS coordinates, camera serial, author name, tool comments.
+#
+# The images below are built by hand rather than with an imaging library, so
+# these tests add no dependency the project does not already have.
+# ---------------------------------------------------------------------------
+
+import struct  # noqa: E402
+import zlib  # noqa: E402
+
+from graphify.security import (  # noqa: E402
+    image_metadata_supported,
+    images_enabled,
+    strip_image_metadata,
+)
+
+
+def _png_chunk(ctype: bytes, data: bytes) -> bytes:
+    return (
+        len(data).to_bytes(4, "big")
+        + ctype
+        + data
+        + zlib.crc32(ctype + data).to_bytes(4, "big")
+    )
+
+
+def _make_png() -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"tEXt", b"Comment\x00build host 10.0.0.7")
+        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00"))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _jpeg_segment(marker: int, payload: bytes) -> bytes:
+    return bytes((0xFF, marker)) + (len(payload) + 2).to_bytes(2, "big") + payload
+
+
+def _make_jpeg() -> bytes:
+    return (
+        b"\xff\xd8"
+        + _jpeg_segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+        + _jpeg_segment(0xE1, b"Exif\x00\x00II*\x00\x08\x00\x00\x00GPS-55.75-37.61")
+        + _jpeg_segment(0xFE, b"exported by internal tool")
+        + _jpeg_segment(0xDA, b"\x01\x01\x00")
+        + b"\x12\x34\x56"
+        + b"\xff\xd9"
+    )
+
+
+def _riff_chunk(fourcc: bytes, data: bytes) -> bytes:
+    return fourcc + len(data).to_bytes(4, "little") + data + (b"\x00" if len(data) % 2 else b"")
+
+
+def _make_webp() -> bytes:
+    body = (
+        _riff_chunk(b"VP8X", bytes([0b00001100]) + b"\x00" * 9)
+        + _riff_chunk(b"VP8 ", b"\x00" * 10)
+        + _riff_chunk(b"EXIF", b"II*\x00gps-55.75-37.61")
+    )
+    return b"RIFF" + (len(body) + 4).to_bytes(4, "little") + b"WEBP" + body
+
+
+def test_png_text_chunks_are_removed_and_the_rest_survives():
+    raw = _make_png()
+    out, removed = strip_image_metadata(raw, "image/png")
+    assert removed == ["tEXt"]
+    assert b"build host 10.0.0.7" not in out
+    assert out.startswith(b"\x89PNG\r\n\x1a\n")
+    for keep in (b"IHDR", b"IDAT", b"IEND"):
+        assert keep in out
+
+
+def test_jpeg_exif_and_comment_are_removed_and_pixels_are_untouched():
+    raw = _make_jpeg()
+    out, removed = strip_image_metadata(raw, "image/jpeg")
+    assert removed == ["APP1/Exif", "COM"]
+    assert b"GPS-55.75-37.61" not in out
+    assert b"exported by internal tool" not in out
+    assert b"JFIF" in out                       # the render header stays
+    assert out.endswith(b"\x12\x34\x56\xff\xd9")  # entropy data byte-identical
+
+
+def test_webp_exif_is_removed_and_the_container_stays_consistent():
+    raw = _make_webp()
+    out, removed = strip_image_metadata(raw, "image/webp")
+    assert removed == ["EXIF"]
+    assert b"gps-55.75-37.61" not in out
+    assert out[:4] == b"RIFF" and out[8:12] == b"WEBP"
+    assert int.from_bytes(out[4:8], "little") == len(out) - 8
+    # Advertising Exif/XMP that is no longer there makes strict decoders refuse.
+    assert out[20] & 0b00001100 == 0
+
+
+def test_gif_is_left_alone_and_says_so():
+    gif = b"GIF89a" + b"\x01\x00\x01\x00\x00\x00\x00" + b"\x21\xfe\x08tool v1\x00" + b"\x3b"
+    out, removed = strip_image_metadata(gif, "image/gif")
+    assert out == gif and removed == []
+    assert image_metadata_supported("image/gif") is False
+    assert image_metadata_supported("image/jpeg") is True
+
+
+@pytest.mark.parametrize(
+    "raw,media",
+    [
+        (b"\xff\xd8\xff\xe1\x00", "image/jpeg"),        # truncated segment length
+        (b"\x89PNG\r\n\x1a\n" + b"\xff\xff\xff\xff" + b"tEXt", "image/png"),  # absurd length
+        (b"RIFF\x04\x00\x00\x00WEBP", "image/webp"),    # no chunks at all
+        (b"not an image at all", "image/png"),
+    ],
+)
+def test_malformed_input_is_returned_untouched(raw, media):
+    # A corrupted image would be a worse outcome than a retained metadata block.
+    out, removed = strip_image_metadata(raw, media)
+    assert out == raw and removed == []
+
+
+def test_images_are_on_by_default_and_can_be_kept_local(monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_NO_IMAGES", raising=False)
+    assert images_enabled() is True
+    monkeypatch.setenv("GRAPHIFY_NO_IMAGES", "1")
+    assert images_enabled() is False
+
+
+def test_dispatched_image_is_stripped_and_the_dispatch_is_announced(tmp_path, capsys):
+    from graphify import llm
+
+    img = tmp_path / "screenshot.png"
+    img.write_bytes(_make_png())
+    refs = llm._build_image_refs([img], tmp_path, read_bytes=True)
+
+    assert len(refs) == 1
+    assert refs[0].raw is not None
+    assert b"build host 10.0.0.7" not in refs[0].raw, "metadata reached the request body"
+    err = capsys.readouterr().err
+    assert "dispatched as pixels" in err and "metadata removed" in err
