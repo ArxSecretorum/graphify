@@ -6,6 +6,7 @@ import html
 import http.client
 import os
 import re
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -510,6 +511,9 @@ _PLACEHOLDER_VALUE_RE = re.compile(
         (?:[-_.](?:token|key|secret|password|pass|credential|id|uri|url|name))*
       | <[^>]*>                     # <your-token-here>
       | \$\{[^}]*\}                 # ${API_TOKEN}
+      | \{[A-Za-z_][A-Za-z0-9_]*\}  # {nonce} — подстановка f-строки и str.format;
+                                    # значение подставляется в момент выполнения,
+                                    # в тексте его нет
       | (?-i:\$[A-Z_][A-Z0-9_]*)    # $API_TOKEN — uppercase only, so that a real
                                     # value like $uperSecret2024 is not excused.
                                     # The (?-i:…) is load-bearing: the whole
@@ -537,7 +541,32 @@ _PLACEHOLDER_VALUE_RE = re.compile(
 # plus spaces. The body must be whole LINES that are either a long unbroken
 # base64 run or an RFC 1421 header; English between two marker mentions is
 # neither.
-_PEM_BODY = r"\s*(?:[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9\-]+:[^\r\n]*)[ \t]*\r?\n)+[ \t]*"
+#
+# Two shapes of a real key were rejected by the first version of this body, and
+# both were measured, not imagined:
+#
+#   * The LAST base64 line is short — its length is whatever the key size leaves
+#     over. Requiring 16+ characters on every line let a real key through: a
+#     final line of 8 characters was not redacted, a final line of 4 was not
+#     redacted, and only 16 was. Key size is not something the document author
+#     chooses for us.
+#   * An encrypted key carries `Proc-Type:` / `DEK-Info:` headers followed by a
+#     BLANK line before the body. A body that admits no empty lines stopped at
+#     that gap and matched nothing at all.
+#
+# The strictness that remains is the part that earns its keep: every non-empty
+# body line must be a whole line of base64 or an RFC 1421 header, so English
+# prose between two marker mentions is still not a key. At least one such line
+# is required, so a blank line alone cannot open the body.
+_PEM_LINE = r"[ \t]*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9\-]+:[^\r\n]*)[ \t]*\r?\n"
+_PEM_BLANK = r"[ \t]*\r?\n"
+_PEM_TAIL = r"(?:[ \t]*[A-Za-z0-9+/]{2,15}={0,2}[ \t]*\r?\n)?"
+_PEM_BODY = (
+    r"\s*(?:" + _PEM_BLANK + r"|" + _PEM_LINE + r")*"
+    + _PEM_LINE
+    + _PEM_TAIL
+    + r"[ \t]*"
+)
 _PEM_PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----" + _PEM_BODY +
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----"
@@ -572,6 +601,20 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|sk-(?:proj-)?[A-Za-z0-9_\-]{20,}"                                 # OpenAI
     r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"                             # Stripe
     r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"    # JWT
+    # Measured gap: of fourteen credential families written out in prose — with
+    # no `name =` next to them, so only this rule can see them — eleven were not
+    # matched at all. Each of the additions below carries a vendor-issued prefix,
+    # which is why shape alone is enough and the false-positive risk is near zero.
+    r"|npm_[A-Za-z0-9]{36,}"                                             # npm
+    r"|pypi-[A-Za-z0-9_\-]{16,}"                                         # PyPI
+    r"|SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}"                     # SendGrid
+    r"|dop_v1_[a-f0-9]{64}"                                              # DigitalOcean
+    r"|hv[bsr]\.[A-Za-z0-9_\-]{24,}"                                     # HashiCorp Vault
+    r"|shp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}"                               # Shopify
+    r"|sq0(?:atp|csp|idp)-[A-Za-z0-9_\-]{22,}"                           # Square
+    r"|key-[0-9a-f]{32}"                                                 # Mailgun
+    r"|[0-9]{8,10}:AA[A-Za-z0-9_\-]{32,}"                                # Telegram bot
+    r"|[AS][CK][0-9a-fA-F]{32}"                                          # Twilio SID / key
     r")(?![A-Za-z0-9_\-])"
 )
 
@@ -581,7 +624,9 @@ _SECRET_NAME = (
 # changelog became a redaction. `password`/`passwd`/`passphrase` carry the
 # meaning; `pass` alone as a config key is rare enough to lose.
     r"(?:pass(?:word|wd|phrase)|secret|token|nonce|proof"
-    r"|(?:api|access|secret|private|signing|encryption|session)[_\-]?key"
+    # `account` covers the Azure storage form `AccountKey=…`, which has no vendor
+    # prefix of its own and so was reachable by no rule at all.
+    r"|(?:api|access|secret|private|signing|encryption|session|account)[_\-]?key"
     r"|(?:client|app|application)[_\-]?secret"
     r"|(?:auth|access|refresh|bearer|id|admin|api|app|user|session)[_\-]?token"
     r"|credentials?|authorization)"
@@ -608,10 +653,16 @@ _SECRET_NAME = (
 # the token — a leak reported as a success.
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"""(?ix)
-    # No lookbehind: PGPASSWORD and MYSQLPASSWORD glue the vocabulary word to a
-    # prefix with no separator. Safe now that bare `pass` is gone and the suffix
-    # must attach through _ or -; measured at zero false positives on the whole
-    # graphify corpus.
+    # No general lookbehind: PGPASSWORD and MYSQLPASSWORD glue the vocabulary
+    # word to a prefix with no separator, and excluding word characters before
+    # the name lost every one of them.
+    #
+    # `NO` is the single exception, and it was found in the wild: a sudoers line
+    # `arxwerk ALL=(root) NOPASSWD: /usr/bin/systemctl restart …` had the command
+    # path redacted, because NOPASSWD ends in the vocabulary word. Two characters
+    # is the narrowest exclusion that covers it; `casino_password` is unaffected,
+    # since what precedes the name there is `o_`, not `no`.
+    (?<![Nn][Oo])
     (""" + _SECRET_NAME + r"""(?:[_\-]\w+)*)            # 1: name (+ _SUFFIX)
     ("?\s*[:=]\s*                                      # 2: separator
         (?:(?:Bearer|Basic|Digest|Token|SSWS)[ \t]+)?
@@ -655,9 +706,27 @@ _HIGH_ENTROPY_RE = re.compile(
 )
 
 
+_optout_announced = False
+
+
 def redaction_enabled() -> bool:
-    """Return False only when the user has explicitly opted out."""
-    return os.environ.get("GRAPHIFY_NO_REDACT", "").strip().lower() not in {"1", "true", "yes", "on"}
+    """Return False only when the user has explicitly opted out.
+
+    The opt-out says it out loud, once per process. A security control with a
+    silent off switch is indistinguishable from a working one, and the person
+    reading the output is the one who has to know that document text is now
+    leaving the machine verbatim.
+    """
+    global _optout_announced
+    disabled = os.environ.get("GRAPHIFY_NO_REDACT", "").strip().lower() in {"1", "true", "yes", "on"}
+    if disabled and not _optout_announced:
+        _optout_announced = True
+        print(
+            "[graphify] WARNING: GRAPHIFY_NO_REDACT is set - outbound secret redaction is OFF. "
+            "Document text is dispatched to the backend exactly as written, credentials included.",
+            file=sys.stderr,
+        )
+    return not disabled
 
 
 def _redaction_strict() -> bool:
@@ -678,28 +747,116 @@ _NON_SECRET_VALUES = frozenset({
     "disabled", "auto", "default", "always", "never", "inherit",
 })
 
+# `default` is the shipped password of ClickHouse and of Grafana. As the value of
+# a setting (`auth: default`) it is a mode; as the value of a password it is the
+# credential itself, and the whole point of the default password is that nobody
+# changed it. The name decides which one it is.
+_SETTING_UNLESS_PASSWORD = frozenset({"default"})
+_PASSWORD_NAME_RE = re.compile(r"(?i)pass(?:word|wd|phrase)")
 
-def _is_placeholder(value: str) -> bool:
+# `sk-...`, `ghp_…` — a VENDOR PREFIX followed by an ellipsis is how documentation
+# writes "your key goes here". The previous rule excused any value at all under 24
+# characters as long as it ended in an ellipsis, which amnestied a real truncated
+# secret (`api_key: aB3dEf9...`) on the strength of its punctuation. The prefix now
+# has to look like a prefix: a short token ending in `-` or `_`, or nothing.
+_PREFIX_ELLIPSIS_RE = re.compile(r"(?i)^(?:[a-z][a-z0-9]{0,7}[-_])?(?:\.\.\.|…)$")
+
+# A bare ALL-CAPS identifier is a reference to a constant or an environment
+# variable, not a value: `token_budget = BUDGET`, `api_key = API_KEY`. This is the
+# same exemption `$API_TOKEN` already had, minus the dollar sign — measured as the
+# single distinct false positive across graphify's own 368-file document corpus,
+# where it appeared 29 times. Digits disqualify it (`SECRET123` is a value, not a
+# reference), and so does length: a long all-caps run is not an identifier anyone
+# types by hand.
+_CONSTANT_REFERENCE_RE = re.compile(r"^[A-Z][A-Z_]{0,11}$")
+
+# A value this short carries less entropy than the marker that would replace it,
+# so redacting it costs the corpus a fact and buys no privacy. Measured on
+# graphify's own tests, where `api_key="k"`, `token = 'x'` and `model="m"` were
+# the entire remaining noise: forty substitutions across eleven files, every one
+# of them a one-character stub.
+_MIN_SECRET_LEN = 4
+
+# Longest digit run still readable as a setting rather than a credential.
+_MAX_SETTING_DIGITS = 8
+
+
+def _is_placeholder(value: str, name: str = "") -> bool:
     stripped = value.strip().strip("\"'`")
-    if stripped.lower() in _NON_SECRET_VALUES:
+    low = stripped.lower()
+    if low in _NON_SECRET_VALUES:
+        if not (low in _SETTING_UNLESS_PASSWORD and _PASSWORD_NAME_RE.search(name)):
+            return True
+    # A SHORT number in the value slot is a size, a port, a limit or a budget:
+    # `token_budget=2000`, `session_token_port=5432`, `max_tokens=8192`. Measured
+    # on an unrelated project's documentation, where those were the whole of the
+    # noise the name vocabulary produced.
+    #
+    # The length bound is load-bearing and was found by the existing suite: with
+    # no bound, `api_key: 0011223344556677` — a sixteen-digit key — was excused as
+    # a setting. Ports stop at five digits and a byte limit at eight; a number
+    # longer than that is not a knob anyone turns.
+    #
+    # The name that says password is exempt entirely: `password: 1234` is a PIN,
+    # a bad one, but a credential.
+    if (
+        stripped.isdigit()
+        and len(stripped) <= _MAX_SETTING_DIGITS
+        and not _PASSWORD_NAME_RE.search(name)
+    ):
         return True
-    # `sk-...`, `ghp_…` — a token prefix followed by an ellipsis is the universal
-    # way documentation writes "your key goes here".
-    if stripped.endswith(("...", "…")) and len(stripped) <= 24:
+    if _PREFIX_ELLIPSIS_RE.match(stripped):
+        return True
+    if _CONSTANT_REFERENCE_RE.match(stripped):
         return True
     return bool(_PLACEHOLDER_VALUE_RE.match(stripped))
 
 
-def redact_secrets(text: str) -> tuple[str, int]:
+# Formats in which a bare token after `=` or `:` is a literal VALUE. Everywhere
+# else it is an expression or a type, and reading it as a credential is a category
+# error rather than a tuning problem: measured on graphify's own source, the bare
+# branch of the assignment rule rewrote `password: str,` (a type annotation),
+# `_CHARS_PER_TOKEN = 4`, `token = match.group(0)` — which it also left
+# syntactically broken — and `_CREDENTIAL_STORE_DIRS = frozenset({`. 151
+# substitutions across 27 files, none of them a secret.
+#
+# A hardcoded secret in program source is a quoted literal (`API_KEY = "sk-…"`),
+# and quoted values are still matched everywhere, so this costs no coverage there.
+# Shell, Dockerfiles and .env-shaped config stay on the bare list because
+# `export API_KEY=abc123` is exactly how a secret is written in them.
+_BARE_VALUE_FORMATS = frozenset({
+    "", ".md", ".mdx", ".qmd", ".skill", ".txt", ".rst", ".html", ".htm",
+    ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env",
+    ".sh", ".bash", ".zsh", ".ksh", ".fish", ".dockerfile", ".tf", ".tfvars",
+})
+
+
+def _bare_values_are_literals(path: "str | Path | None") -> bool:
+    """True when a bare token after the separator is a value, not an expression.
+
+    Unknown path means unknown format, and the safe unknown is the wider rule:
+    a caller that does not say where the text came from still gets bare values
+    inspected, exactly as before this argument existed.
+    """
+    if path is None:
+        return True
+    return Path(path).suffix.lower() in _BARE_VALUE_FORMATS
+
+
+def redact_secrets(text: str, *, path: "str | Path | None" = None) -> tuple[str, int]:
     """Replace credential-shaped substrings with stable markers.
 
     Returns the redacted text and the number of substitutions made, so the caller
     can tell the user that something was withheld rather than redacting silently.
     Honors ``GRAPHIFY_NO_REDACT`` (off) and ``GRAPHIFY_REDACT_STRICT`` (also redact
     high-entropy blobs).
+
+    *path* is the file the text came from. It selects nothing but one thing: in
+    program source, only a QUOTED value can be a credential.
     """
     if not text or not redaction_enabled():
         return text, 0
+    bare_ok = _bare_values_are_literals(path)
 
     hits = 0
 
@@ -740,11 +897,24 @@ def redact_secrets(text: str) -> tuple[str, int]:
         # the name vocabulary happens to match inside it.
         if value.startswith("<redacted"):
             return match.group(0)
-        if _is_placeholder(value):
+        quoted = value[:1] in {'"', "'"} and value[-1:] == value[:1] and len(value) > 1
+        if not bare_ok and not quoted:
+            # Program source: an unquoted token here is an expression, a type or
+            # a constant, never a credential.
             return match.group(0)
-        quote = value[0] if value[:1] in {'"', "'"} and value[-1:] == value[:1] else ""
+        if not quoted and "(" in value:
+            # The value capture stops before `)`, so a `(` inside it is by
+            # construction an unclosed call — documentation carrying a code
+            # sample, not a credential. Found as `password: z.string().min(8)`
+            # in a skill document, which the rule rewrote into broken syntax.
+            # An unquoted password containing a parenthesis loses out; a quoted
+            # one does not, and quoting is how such a value is written anyway.
+            return match.group(0)
+        if _is_placeholder(value, name):
+            return match.group(0)
+        quote = value[0] if quoted else ""
         inner = value[1:-1] if quote else value
-        if not inner:
+        if len(inner) < _MIN_SECRET_LEN:
             return match.group(0)
         hits += 1
         return f"{name}{separator}{quote}{redaction_marker(inner)}{quote}"

@@ -608,7 +608,10 @@ def _read_files(units: "list[Path | FileSlice]", root: Path) -> str:
         # Whole files are still capped (covers non-splittable large files like
         # code); slices are already bounded to the cap, so the cap is a no-op.
         # Redaction runs after the cap so its cost is bounded by the cap too.
-        safe_content, redacted = redact_secrets(content[:_FILE_CHAR_CAP])
+        # The path goes with the text: in program source an unquoted token after
+        # `=` is an expression, not a credential, and reading it as one rewrote
+        # type annotations and broke syntax in the corpus it was protecting.
+        safe_content, redacted = redact_secrets(content[:_FILE_CHAR_CAP], path=p)
         if redacted:
             redacted_files.append((rel, redacted))
         parts.append(_wrap_untrusted(rel, safe_content))
@@ -2607,6 +2610,15 @@ def _call_llm(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
         )
     mdl = model or _default_model_for_backend(backend)
+
+    # `_read_files` is not the only way text leaves this machine. The dedup
+    # tiebreaker and community labelling send node LABELS through here, and for
+    # markdown those labels are built by a deterministic extractor straight from
+    # the raw file — the redaction in `_read_files` never touched them. The
+    # prompt around them is instructions and carries no credential shape, so
+    # redacting the whole thing costs nothing and makes the claim "a secret
+    # cannot leave the machine" true at every outbound boundary rather than one.
+    prompt, _ = redact_secrets(prompt)
 
     def _rec(inp, out) -> None:
         if usage_out is not None:

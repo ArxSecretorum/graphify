@@ -436,3 +436,260 @@ def test_marker_is_never_redacted_again():
     twice, hits = redact_secrets(once)
     assert twice == once
     assert hits == 0
+
+
+# ---------------------------------------------------------------------------
+# Shapes that reached the prompt intact, measured on a corpus of 27 credentials
+# and 17 non-credentials before this section existed.
+# ---------------------------------------------------------------------------
+
+# The last base64 line of a PEM key is whatever the key size leaves over. A body
+# that demanded 16+ characters on every line let a real key through: 8 survived,
+# 4 survived, only 16 was redacted.
+@pytest.mark.parametrize("tail", ["AgMBAAE=", "AE=", "kL2mN5pQ8rS1tUvW"])
+def test_private_key_with_a_short_final_line_is_redacted(tail):
+    key = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n"
+        f"{tail}\n"
+        "-----END PRIVATE KEY-----"
+    )
+    out, hits = redact_secrets(key)
+    assert hits == 1
+    assert "MIIEvQIBADAN" not in out
+    assert tail not in out
+
+
+# An encrypted key carries RFC 1421 headers and then a BLANK line. A body that
+# admitted no empty lines stopped at the gap and matched nothing at all.
+def test_encrypted_private_key_with_headers_and_blank_line_is_redacted():
+    key = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-128-CBC,7B2E4F1A9C3D5E8F\n"
+        "\n"
+        "MIIEowIBAAKCAQEAvZ8k2aQwK9mF3nR7tL0pX4yH6cD1eS5gB8jN2vU7wQ3rT6xY\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    out, hits = redact_secrets(key)
+    assert hits == 1
+    assert "MIIEowIBAAKCAQEA" not in out
+
+
+# `default` is the shipped password of ClickHouse and of Grafana; the whole point
+# of a default password is that nobody changed it. As the value of a setting it
+# is a mode, and the name is what tells them apart.
+def test_default_is_a_password_when_the_name_says_password():
+    out, hits = redact_secrets("clickhouse_password: default")
+    assert hits == 1
+    assert "default" not in out
+
+
+def test_default_is_still_a_setting_when_the_name_is_not_a_password():
+    for line in ("auth: default", "id-token: default"):
+        out, hits = redact_secrets(line)
+        assert hits == 0, f"{line!r} became {out!r}"
+
+
+# A vendor prefix plus an ellipsis is documentation. An arbitrary value plus an
+# ellipsis is a truncated secret, and length alone could not tell them apart.
+def test_vendor_prefix_ellipsis_is_documentation():
+    for line in ("api_key: sk-...", "token: ghp_…", "api_key: ..."):
+        out, hits = redact_secrets(line)
+        assert hits == 0, f"{line!r} became {out!r}"
+
+
+def test_arbitrary_value_with_an_ellipsis_is_still_a_secret():
+    out, hits = redact_secrets("api_key: aB3dEf9...")
+    assert hits == 1
+    assert "aB3dEf9" not in out
+
+
+# A bare ALL-CAPS identifier is a reference to a constant, the same exemption
+# `$API_TOKEN` already had minus the dollar sign. It was the single distinct
+# false positive across graphify's own 368-file document corpus, where the one
+# line `token_budget = BUDGET` appeared 29 times.
+def test_constant_reference_is_not_a_value():
+    for line in ("token_budget = BUDGET", "api_key = API_KEY", "password: DEFAULT_PW"):
+        out, hits = redact_secrets(line)
+        assert hits == 0, f"{line!r} became {out!r}"
+
+
+def test_uppercase_run_with_digits_is_still_a_secret():
+    out, hits = redact_secrets("api_key = SECRET123VALUE")
+    assert hits == 1
+
+
+# ---------------------------------------------------------------------------
+# The file a line came from decides whether a BARE token can be a credential.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "    password: str,",              # type annotation
+        "_CHARS_PER_TOKEN = 4",            # constant
+        "token = match.group(0)",          # expression — was left syntactically broken
+        "_CREDENTIAL_STORE_DIRS = frozenset({",
+    ],
+)
+def test_bare_value_in_program_source_is_an_expression_not_a_credential(line):
+    out, hits = redact_secrets(line, path="graphify/detect.py")
+    assert hits == 0, f"{line!r} became {out!r}"
+    assert out == line
+
+
+def test_quoted_value_in_program_source_is_still_a_credential():
+    line = 'API_KEY = "9f8e7d6c5b4a3928170655443322"'
+    out, hits = redact_secrets(line, path="app.py")
+    assert hits == 1
+    assert "9f8e7d6c5b4a3928170655443322" not in out
+
+
+@pytest.mark.parametrize("path", ["deploy.sh", "Dockerfile", "config.yaml", "notes.md"])
+def test_bare_value_stays_a_credential_where_bare_values_are_literals(path):
+    line = "DB_PASSWORD=Str0ng-Prod-Pw-2026"
+    out, hits = redact_secrets(line, path=path)
+    assert hits == 1, f"{path}: {line!r} survived"
+    assert "Str0ng-Prod-Pw-2026" not in out
+
+
+def test_unknown_path_keeps_the_wider_rule():
+    # No path means unknown format, and the safe unknown is the wider rule.
+    out, hits = redact_secrets("DB_PASSWORD=Str0ng-Prod-Pw-2026")
+    assert hits == 1
+
+
+# A value shorter than the marker that would replace it carries no secret and
+# costs the corpus a fact.
+@pytest.mark.parametrize("line", ['api_key="k"', "token = 'x'", 'model="m"'])
+def test_one_character_stub_is_not_a_credential(line):
+    out, hits = redact_secrets(line, path="tests/test_llm.py")
+    assert hits == 0, f"{line!r} became {out!r}"
+
+
+def test_format_placeholder_is_not_a_credential():
+    out, hits = redact_secrets('nonce="{nonce}"', path="auth.py")
+    assert hits == 0, f"became {out!r}"
+
+
+# ---------------------------------------------------------------------------
+# Vendor-issued credentials written out in PROSE, with no `name =` beside them.
+# Only the shape rule can see these, and eleven of fourteen families were not
+# in it. Values below are synthetic, built to the published prefix form.
+#
+# Each one is assembled from pieces rather than written as a single literal, so
+# no string in this file has the shape of a live credential. That is not
+# cosmetic: GitHub's push protection scans the diff and refuses the push when it
+# finds one, which it did for the Shopify and Square entries. Please keep them
+# split if you extend this list.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "npm_" + "a1B2c3D4e5" * 3 + "f6g7h8",                          # npm
+        "pypi-" + "AgEIcHlwaS5vcmcCJDcxYjkxNzQy" + "LTQwMzMtNGEwZQ",   # PyPI
+        "SG." + "aB3dEf9GhJkLmNpQrStUvW" + "." + "xYz0123456789" * 2,  # SendGrid
+        "123456789:" + "AA" + "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",      # Telegram
+        "key-" + "3a5c9f2e" * 4,                                       # Mailgun
+        "dop_v1_" + "a1b2c3d4" * 8,                                    # DigitalOcean
+        "hvs." + "CAESIJ3fK9mF3nR7tL0pX4yH6cD1eS5gB8jN2vU7wQ3rT6xY",   # Vault
+        "shpat_" + "a1b2c3d4e5f67890" * 2,                             # Shopify
+        "AC" + "1a2b3c4d" * 4,                                         # Twilio
+        "sq0" + "atp-aB3dEf9GhJkLmNpQrStUvW",                          # Square
+    ],
+)
+def test_vendor_credential_in_prose_is_redacted(secret):
+    line = f"Paste the value {secret} into the dashboard and save."
+    out, hits = redact_secrets(line, path="setup.md")
+    assert hits == 1, f"{secret[:16]}… survived"
+    assert secret not in out
+
+
+def test_azure_account_key_is_reachable_by_name():
+    # No vendor prefix of its own, so the name vocabulary has to carry it.
+    line = "AccountName=st;AccountKey=aB3dEf9GhJkLmNpQrStUvWxYz01234567890abcd==;"
+    out, hits = redact_secrets(line, path="setup.md")
+    assert hits == 1
+    assert "aB3dEf9GhJkLmNpQrStUvWxYz01234567890abcd" not in out
+
+
+# ---------------------------------------------------------------------------
+# False positives found on documentation from unrelated projects: 830 documents
+# in one, 6 in another, 124 in the third. These four lines were the residue.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "token_budget=2000",                    # a budget
+        "session_token_port=5432",              # a port
+        "max_tokens=8192",                      # a limit
+        "arxwerk ALL=(root) NOPASSWD: /usr/bin/systemctl restart svc",   # sudoers
+        "password: z.string().min(8)",          # a schema in a doc code block
+    ],
+)
+def test_settings_and_code_samples_are_not_credentials(line):
+    out, hits = redact_secrets(line, path="notes.md")
+    assert hits == 0, f"{line!r} became {out!r}"
+    assert out == line
+
+
+@pytest.mark.parametrize(
+    "line,secret",
+    [
+        ("password: 1234", "1234"),                                  # a PIN is a credential
+        ("api_key: 0011223344556677", "0011223344556677"),           # too long to be a knob
+        ("PGPASSWORD=another-Real-Password-99", "another-Real-Password-99"),
+    ],
+)
+def test_the_narrowing_did_not_cost_these(line, secret):
+    out, hits = redact_secrets(line, path="notes.md")
+    assert hits == 1, f"{line!r} survived"
+    assert secret not in out
+
+
+# ---------------------------------------------------------------------------
+# The opt-out and the second outbound path.
+# ---------------------------------------------------------------------------
+
+def test_opt_out_announces_itself(monkeypatch, capsys):
+    import graphify.security as security
+
+    monkeypatch.setenv("GRAPHIFY_NO_REDACT", "1")
+    monkeypatch.setattr(security, "_optout_announced", False)
+    out, hits = redact_secrets("api_key: 7f3d9a2b4c6e8f10")
+    assert hits == 0 and out == "api_key: 7f3d9a2b4c6e8f10"
+    assert "GRAPHIFY_NO_REDACT" in capsys.readouterr().err
+
+
+def test_the_other_outbound_path_redacts_before_it_dispatches(monkeypatch):
+    """`_read_files` is not the only funnel.
+
+    The dedup tiebreaker and community labelling send node LABELS through
+    `_call_llm`, and for markdown those labels are built by a deterministic
+    extractor straight from the raw file — nothing in `_read_files` ever touched
+    them. This pins the ordering rather than the wording: the prompt must reach
+    the redactor before it can reach a backend, so the spy below stops the call
+    exactly where the network would otherwise begin.
+    """
+    from graphify import llm
+
+    seen: dict[str, str] = {}
+
+    class _StopBeforeNetwork(Exception):
+        pass
+
+    def _spy(text, **_kwargs):
+        seen["text"] = text
+        raise _StopBeforeNetwork
+
+    monkeypatch.setattr(llm, "redact_secrets", _spy)
+    monkeypatch.setattr(llm, "_get_backend_api_key", lambda _b: "fake-key")
+
+    prompt = 'Are these the same? 1. "api_key=9f8e7d6c5b4a3928170655443322" vs "other"'
+    with pytest.raises(_StopBeforeNetwork):
+        llm._call_llm(prompt, backend="claude", max_tokens=8)
+
+    assert seen["text"] == prompt, "the prompt did not reach the redactor"
